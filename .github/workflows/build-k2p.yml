@@ -189,10 +189,53 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
 
-          # 需要什么自己加（示例）
-          # CONFIG_PACKAGE_luci-app-sqm=y
-          # CONFIG_PACKAGE_luci-app-upnp=y
-          # CONFIG_PACKAGE_luci-app-ddns=y
+          # WireGuard
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+
+          # ---- 插件（对齐红米 AX6000，剔除 MTK 专属/闭源项与 honk）----
+
+          # DDNS-GO 动态 DNS
+          CONFIG_PACKAGE_ddns-go=y
+          CONFIG_PACKAGE_luci-app-ddns-go=y
+          CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn=y
+
+          # MSD Lite 组播转单播 / IPTV
+          CONFIG_PACKAGE_msd_lite=y
+          CONFIG_PACKAGE_luci-app-msd_lite=y
+          CONFIG_PACKAGE_luci-i18n-msd_lite-zh-cn=y
+
+          # UPnP（miniupnpd 是变体包，真实名 miniupnpd-nftables）
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
+
+          # Vlmcsd KMS 激活
+          CONFIG_PACKAGE_vlmcsd=y
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-i18n-vlmcsd-zh-cn=y
+
+          # ttyd 网页终端
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
+
+          # Argon 主题
+          CONFIG_PACKAGE_luci-theme-argon=y
+
+          # 常用工具
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_tcpdump=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_ca-certificates=y
+          CONFIG_PACKAGE_openssl-util=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          CONFIG_PACKAGE_zram-swap=y
+          CONFIG_PACKAGE_kmod-zram=y
+          CONFIG_PACKAGE_kmod-tcp-bbr=y
           CFGEOF
           echo "===== 写入的 .config ====="
           cat .config
@@ -212,6 +255,20 @@ jobs:
           fi
           echo "===== 生效包数量 ====="
           grep -cE '^CONFIG_PACKAGE_.*=y' .config
+          echo "===== 插件预检（[y]=已编入 [ ]=被 defconfig 丢弃）====="
+          for p in ddns-go luci-app-ddns-go luci-i18n-ddns-go-zh-cn \
+                   msd_lite luci-app-msd_lite luci-i18n-msd_lite-zh-cn \
+                   miniupnpd-nftables luci-app-upnp luci-i18n-upnp-zh-cn \
+                   vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn \
+                   ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn \
+                   luci-theme-argon kmod-wireguard luci-proto-wireguard \
+                   htop nano tcpdump curl zram-swap kmod-zram kmod-tcp-bbr; do
+            if grep -qE "^CONFIG_PACKAGE_${p}=y$" .config; then
+              echo "  [y] $p"
+            else
+              echo "  [ ] $p"
+            fi
+          done
 
       - name: 预下载源码包
         run: |

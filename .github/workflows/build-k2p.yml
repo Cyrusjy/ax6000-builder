@@ -194,12 +194,20 @@ jobs:
           # CONFIG_PACKAGE_luci-app-upnp=y
           # CONFIG_PACKAGE_luci-app-ddns=y
           CFGEOF
-          make defconfig
+          echo "===== 写入的 .config ====="
+          cat .config
+          echo "===== make defconfig ====="
+          if ! make defconfig; then
+            echo "::error::make defconfig 失败，诊断信息："
+            ls -la tmp 2>/dev/null || true
+            [ -f .config ] && tail -40 .config || true
+            exit 1
+          fi
+          echo "===== defconfig 后的 TARGET 相关行 ====="
+          grep -E '^CONFIG_TARGET_(MULTI_PROFILE|ramips|DEVICE_)' .config | sort || true
           echo "===== 目标校验 ====="
-          grep -E '^CONFIG_TARGET_(ramips|MULTI_PROFILE|DEVICE_ramips_mt7621_DEVICE_phicomm_k2p)=' .config || true
           if ! grep -qE '^CONFIG_TARGET_(DEVICE_)?ramips_mt7621_DEVICE_phicomm_k2p=y$' .config; then
-            echo "::error::profile phicomm_k2p 没被选中，实际 TARGET 相关行："
-            grep -E '^CONFIG_TARGET_(MULTI_PROFILE|DEVICE|ramips)' .config | head -20 || true
+            echo "::error::profile phicomm_k2p 没被选中"
             exit 1
           fi
           echo "===== 生效包数量 ====="

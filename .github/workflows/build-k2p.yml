@@ -123,13 +123,25 @@ jobs:
 
           # --- dts: firmware 分区吃到整片 ---
           text = dts.read_text(encoding="utf-8")
+
           old = "reg = <0xa0000 0xf60000>;"
           new = "reg = <0x%x 0x%x>;" % (FW_OFF, FW_SIZE)
           if text.count(old) != 1:
               die("%s 里 %r 出现 %d 次（预期 1 次），上游布局可能变了"
                   % (dts.name, old, text.count(old)))
-          dts.write_text(text.replace(old, new), encoding="utf-8")
+          text = text.replace(old, new)
           print("dts:  %s -> %s" % (old, new))
+
+          # --- dts: 32M 片 flash 复位命令不可靠 → broken-flash-reset（防软重启挂死，
+          #     lede#7261 同款；25.12 上游无 m25p,fast-read，只补 broken-flash-reset）---
+          old = "spi-max-frequency = <50000000>;"
+          new = old + chr(10) + chr(9) + chr(9) + "broken-flash-reset;"
+          if text.count(old) != 1:
+              die("%s 里 %r 出现 %d 次（预期 1 次）" % (dts.name, old, text.count(old)))
+          text = text.replace(old, new)
+          print("dts:  追加 broken-flash-reset")
+
+          dts.write_text(text, encoding="utf-8")
 
           # --- mk: IMAGE_SIZE 跟着放大，且只改 phicomm_k2p 这个块 ---
           text = mk.read_text(encoding="utf-8")
@@ -315,20 +327,23 @@ jobs:
           ls -lh "$OUT" || { echo "::error::找不到产物目录"; exit 1; }
           IMG="$(ls "$OUT"/*phicomm_k2p*squashfs-sysupgrade.bin | head -1)"
           [ -n "$IMG" ] || { echo "::error::没有 sysupgrade 镜像"; exit 1; }
+          ITB="$(ls "$OUT"/*phicomm_k2p*initramfs-kernel.bin 2>/dev/null | head -1)"
           SZ=$(stat -c%s "$IMG")
           echo "IMAGE=$(basename "$IMG")"
           echo "SIZE=$SZ"
+          [ -n "$ITB" ] && echo "INITRAMFS=$(basename "$ITB")"
           if [ "$SZ" -ge 32899072 ]; then
             echo "::error::镜像 $SZ 字节超出 32MB 分区上限 32899072"
             exit 1
           fi
-          sha256sum "$IMG" | tee sha256sums.txt
+          sha256sum "$IMG" ${ITB:+$ITB} | tee sha256sums.txt
           cp "$SRC/.config" final.config
           {
             echo "### K2P 32M 编译完成"
             echo "- 源码: \`${{ github.event.inputs.source_ref || 'openwrt-25.12' }}\`"
             echo "- 镜像: \`$(basename "$IMG")\`"
             echo "- 大小: $SZ 字节"
+            [ -n "$ITB" ] && echo "- initramfs: \`$(basename "$ITB")\`"
             echo "- \`$(cat sha256sums.txt)\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "name=$(basename "$IMG")" >> "$GITHUB_OUTPUT"
@@ -339,6 +354,7 @@ jobs:
           name: k2p-32m-${{ github.run_number }}
           path: |
             immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*squashfs-sysupgrade.bin
+            immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*initramfs-kernel.bin
             sha256sums.txt
             final.config
           retention-days: 30
@@ -354,4 +370,5 @@ jobs:
             --title "$TAG" \
             --notes "$NOTES" \
             immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*squashfs-sysupgrade.bin \
+            immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*initramfs-kernel.bin \
             sha256sums.txt final.config

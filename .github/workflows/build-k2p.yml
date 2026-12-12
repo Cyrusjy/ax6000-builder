@@ -196,9 +196,12 @@ jobs:
           CFGEOF
           make defconfig
           echo "===== 目标校验 ====="
-          grep -E '^CONFIG_TARGET_(ramips|MULTI_PROFILE|DEVICE_ramips_mt7621_DEVICE_phicomm_k2p)=' .config
-          grep -q '^CONFIG_TARGET_ramips_mt7621_DEVICE_phicomm_k2p=y$' .config \
-            || { echo "::error::profile phicomm_k2p 没被选中"; exit 1; }
+          grep -E '^CONFIG_TARGET_(ramips|MULTI_PROFILE|DEVICE_ramips_mt7621_DEVICE_phicomm_k2p)=' .config || true
+          if ! grep -qE '^CONFIG_TARGET_(DEVICE_)?ramips_mt7621_DEVICE_phicomm_k2p=y$' .config; then
+            echo "::error::profile phicomm_k2p 没被选中，实际 TARGET 相关行："
+            grep -E '^CONFIG_TARGET_(MULTI_PROFILE|DEVICE|ramips)' .config | head -20 || true
+            exit 1
+          fi
           echo "===== 生效包数量 ====="
           grep -cE '^CONFIG_PACKAGE_.*=y' .config
 

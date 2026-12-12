@@ -1,0 +1,289 @@
+name: Build Phicomm K2P 32M
+
+# ============================================================================
+#  斐讯 K2P A2（MT7621AT + 硬改 512MB DDR3 + 32MB SPI NOR）云编译
+#
+#  与官方镜像的唯一差别：firmware 分区从 0xa0000 起吃到整片 32MiB
+#    dts: reg = <0xa0000 0xf60000>  ->  <0xa0000 0x1f60000>
+#    mk : IMAGE_SIZE := 15744k      ->  32128k
+#
+#  内存不用改：MT7621 的 RAM 由内核 mt7621_memory_detect() 探测
+#  （32/64/128/256MiB 逐级回绕测试，更大则按 448MiB + 64MiB 两段），
+#  512MB 会被识别为 0x0-0x1C000000 与 0x20000000-0x24000000。
+#
+#  用法：Actions -> 左侧 "Build Phicomm K2P 32M" -> Run workflow
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'ImmortalWrt 分支 / 标签'
+        required: true
+        default: 'openwrt-25.12'
+      make_jobs:
+        description: '编译并行度（留空 = 自动）'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-k2p.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: k2p-build
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+  SRC: immortalwrt
+  PROFILE: phicomm_k2p
+
+jobs:
+  build:
+    name: Build (${{ github.event.inputs.source_ref || 'openwrt-25.12' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      # ------------------------------------------------------------------
+      # 0. 免费 runner 只有 ~14GB 可用，ramips 全量编译要 15-20GB
+      # ------------------------------------------------------------------
+      - name: 释放磁盘空间
+        run: |
+          echo "===== 清理前 ====="
+          df -h /
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /usr/local/share/boost || true
+          sudo rm -rf /usr/share/swift || true
+          sudo rm -rf /usr/local/.ghcup || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* || true
+          sudo journalctl --vacuum-size=50M 2>/dev/null || true
+          echo "===== 清理后 ====="
+          df -h /
+
+      - name: 检出本项目
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex \
+            g++ g++-multilib gawk gcc-multilib gettext git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-docutils python3-pip python3-ply \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd
+
+      # ------------------------------------------------------------------
+      # 1. 拉源码（shallow clone，省时间省磁盘）
+      # ------------------------------------------------------------------
+      - name: 克隆源码
+        run: |
+          REF="${{ github.event.inputs.source_ref || 'openwrt-25.12' }}"
+          echo "clone immortalwrt@$REF"
+          git clone --depth=1 --single-branch -b "$REF" \
+            https://github.com/immortalwrt/immortalwrt.git "$SRC"
+          git -C "$SRC" log -1 --format='SOURCE_COMMIT=%H %cd'
+
+      # ------------------------------------------------------------------
+      # 2. 补丁：不用 patch 的 fuzz，而是“定位唯一块 + 精确替换”，
+      #    任何一处与预期不符立即 fail，避免改了一半还继续编译
+      # ------------------------------------------------------------------
+      - name: 应用 32MB 分区补丁
+        run: |
+          cat > /tmp/patch-k2p.py <<'PYEOF'
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+          dts = root / "target/linux/ramips/dts/mt7621_phicomm_k2p.dts"
+          mk = root / "target/linux/ramips/image/mt7621.mk"
+
+          FLASH = 0x02000000        # 32 MiB 整片
+          FW_OFF = 0xA0000          # u-boot/env/factory/permanent_config 之后
+          FW_SIZE = FLASH - FW_OFF  # 0x1F60000 = 32128 KiB
+
+
+          def die(msg):
+              print("ERROR: " + msg, file=sys.stderr)
+              sys.exit(1)
+
+
+          # --- dts: firmware 分区吃到整片 ---
+          text = dts.read_text(encoding="utf-8")
+          old = "reg = <0xa0000 0xf60000>;"
+          new = "reg = <0x%x 0x%x>;" % (FW_OFF, FW_SIZE)
+          if text.count(old) != 1:
+              die("%s 里 %r 出现 %d 次（预期 1 次），上游布局可能变了"
+                  % (dts.name, old, text.count(old)))
+          dts.write_text(text.replace(old, new), encoding="utf-8")
+          print("dts:  %s -> %s" % (old, new))
+
+          # --- mk: IMAGE_SIZE 跟着放大，且只改 phicomm_k2p 这个块 ---
+          text = mk.read_text(encoding="utf-8")
+          start = text.find("define Device/phicomm_k2p")
+          if start < 0:
+              die("%s 里找不到 define Device/phicomm_k2p" % mk.name)
+          end = text.find("\nendef", start)
+          block = text[start:end]
+          old_size = "IMAGE_SIZE := 15744k"
+          if block.count(old_size) != 1:
+              die("phicomm_k2p 块里找不到唯一的 %r" % old_size)
+          new_size = "IMAGE_SIZE := %dk" % (FW_SIZE // 1024)
+          text = text[:start] + block.replace(old_size, new_size) + text[end:]
+          mk.write_text(text, encoding="utf-8")
+          print("mk:   %s -> %s (分区 %d KiB)" % (old_size, new_size, FW_SIZE // 1024))
+          PYEOF
+          python3 /tmp/patch-k2p.py "$SRC"
+
+      - name: 校验补丁结果
+        run: |
+          set -e
+          grep -n 'reg = <0xa0000 0x1f60000>;' \
+            "$SRC/target/linux/ramips/dts/mt7621_phicomm_k2p.dts"
+          grep -n -A4 'define Device/phicomm_k2p' \
+            "$SRC/target/linux/ramips/image/mt7621.mk" | head -12
+          grep -q 'IMAGE_SIZE := 32128k' "$SRC/target/linux/ramips/image/mt7621.mk"
+
+      - name: 确认目标设备存在
+        run: |
+          ls "$SRC/target/linux/ramips/dts/" | grep -i phicomm || true
+          grep -n 'phicomm' "$SRC/target/linux/ramips/image/mt7621.mk" | head -10
+          ls "$SRC/target/linux/ramips/image/mt7621.mk"
+
+      # ------------------------------------------------------------------
+      # 3. feeds
+      # ------------------------------------------------------------------
+      - name: 更新并安装 feeds
+        run: |
+          cd "$SRC"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # ------------------------------------------------------------------
+      # 4. 配置：最小目标 + 中文 LuCI；要加包在下面加一行
+      # ------------------------------------------------------------------
+      - name: 生成 .config
+        run: |
+          cd "$SRC"
+          cat > .config <<'CFGEOF'
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_phicomm_k2p=y
+
+          # LuCI + 中文
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # 需要什么自己加（示例）
+          # CONFIG_PACKAGE_luci-app-sqm=y
+          # CONFIG_PACKAGE_luci-app-upnp=y
+          # CONFIG_PACKAGE_luci-app-ddns=y
+          CFGEOF
+          make defconfig
+          echo "===== 目标校验 ====="
+          grep -E '^CONFIG_TARGET_(ramips|MULTI_PROFILE|DEVICE_ramips_mt7621_DEVICE_phicomm_k2p)=' .config
+          grep -q '^CONFIG_TARGET_ramips_mt7621_DEVICE_phicomm_k2p=y$' .config \
+            || { echo "::error::profile phicomm_k2p 没被选中"; exit 1; }
+          echo "===== 生效包数量 ====="
+          grep -cE '^CONFIG_PACKAGE_.*=y' .config
+
+      - name: 预下载源码包
+        run: |
+          cd "$SRC"
+          make download -j8 V=s
+
+      # ------------------------------------------------------------------
+      # 5. 编译
+      # ------------------------------------------------------------------
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          JOBS="${{ github.event.inputs.make_jobs }}"
+          if [ -z "$JOBS" ]; then JOBS="$(nproc)"; fi
+          echo "make -j$JOBS"
+          make -j"$JOBS" V=s 2>&1 | tee build.log
+
+      - name: 编译失败时输出关键错误
+        if: failure()
+        run: |
+          cd "$SRC" || exit 0
+          grep -nE 'Error [0-9]|error:|ERROR|No rule to make' build.log | tail -40 || true
+
+      - name: 失败时上传编译日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k2p-build-log-${{ github.run_number }}
+          path: |
+            immortalwrt/build.log
+            immortalwrt/.config
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # ------------------------------------------------------------------
+      # 6. 收产物
+      # ------------------------------------------------------------------
+      - name: 整理产物
+        id: collect
+        run: |
+          set -e
+          OUT="$SRC/bin/targets/ramips/mt7621"
+          ls -lh "$OUT" || { echo "::error::找不到产物目录"; exit 1; }
+          IMG="$(ls "$OUT"/*phicomm_k2p*squashfs-sysupgrade.bin | head -1)"
+          [ -n "$IMG" ] || { echo "::error::没有 sysupgrade 镜像"; exit 1; }
+          SZ=$(stat -c%s "$IMG")
+          echo "IMAGE=$(basename "$IMG")"
+          echo "SIZE=$SZ"
+          if [ "$SZ" -ge 32899072 ]; then
+            echo "::error::镜像 $SZ 字节超出 32MB 分区上限 32899072"
+            exit 1
+          fi
+          sha256sum "$IMG" | tee sha256sums.txt
+          cp "$SRC/.config" final.config
+          {
+            echo "### K2P 32M 编译完成"
+            echo "- 源码: \`${{ github.event.inputs.source_ref || 'openwrt-25.12' }}\`"
+            echo "- 镜像: \`$(basename "$IMG")\`"
+            echo "- 大小: $SZ 字节"
+            echo "- \`$(cat sha256sums.txt)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$(basename "$IMG")" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: k2p-32m-${{ github.run_number }}
+          path: |
+            immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*squashfs-sysupgrade.bin
+            sha256sums.txt
+            final.config
+          retention-days: 30
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="k2p-$(date +%Y%m%d-%H%M)"
+          NOTES="Phicomm K2P (32MB flash mod) / 源码 ${{ github.event.inputs.source_ref || 'openwrt-25.12' }}"
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --notes "$NOTES" \
+            immortalwrt/bin/targets/ramips/mt7621/*phicomm_k2p*squashfs-sysupgrade.bin \
+            sha256sums.txt final.config

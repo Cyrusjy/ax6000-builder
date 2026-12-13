@@ -1,0 +1,311 @@
+# ============================================================================
+#  司络 SL-3000（MT7981B + MT7976CN，1G RAM + 32M SPI + 128G eMMC）固件云编译
+#  源码：chasey-dev/immortalwrt-mt798x-rebase（ImmortalWrt 25.12，内核 6.12）
+#  无线：开源 mt76（kmod-mt7915e / kmod-mt7981-firmware），非 AX6000 的闭源 mt_wifi
+#  结构：与 build-ax6000.yml 同款（checkout 到 builder/、源码克隆到 immortalwrt/、
+#        dl+ccache 缓存、commit 作缓存 key、失败输出错误日志）
+# ============================================================================
+
+name: Build SL-3000 (25.12)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: '源码仓库 (owner/repo)'
+        required: true
+        default: 'chasey-dev/immortalwrt-mt798x-rebase'
+      source_ref:
+        description: '源码分支 / 标签'
+        required: true
+        default: '25.12'
+      make_jobs:
+        description: '编译并行度（留空 = 自动使用 CPU 核数）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+# 防止连续两次推送并行跑两个 build（会抢 runner 额度 + 往同一个 tag 发 Release）
+concurrency:
+  group: sl3000-build
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+  SOURCE_DIR: immortalwrt
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+
+    steps:
+      # ------------------------------------------------------------------
+      # 0. 释放磁盘空间（OpenWrt 全量编译需 25-35GB，runner 只有 ~14GB）
+      # ------------------------------------------------------------------
+      - name: 释放磁盘空间
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /usr/local/share/boost || true
+          sudo rm -rf /usr/share/swift || true
+          sudo rm -rf /usr/local/.ghcup || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* || true
+          sudo journalctl --vacuum-size=50M 2>/dev/null || true
+          df -h /
+
+      # ------------------------------------------------------------------
+      # 1. 检出本仓库（只放配置和脚本，不放源码）
+      # ------------------------------------------------------------------
+      - name: 检出编译器仓库
+        uses: actions/checkout@v6
+        with:
+          path: builder
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            file flex g++ g++-multilib gawk gcc-multilib gettext git gperf haveged help2man \
+            libelf-dev libgmp-dev libmpc-dev libmpfr-dev libncurses-dev libssl-dev libtool \
+            lld llvm lzma mkisofs msmtp nano ninja-build patch pkgconf python3 \
+            python3-docutils python3-pip python3-ply python3-pyelftools qemu-utils re2c \
+            rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip upx-ucl \
+            vim wget xmlto xxd zlib1g-dev zstd
+          ccache --version
+
+      # ------------------------------------------------------------------
+      # 2. 克隆上游源码（浅克隆，重试 5 次；必须在恢复缓存之前）
+      # ------------------------------------------------------------------
+      - name: 克隆源码 ${{ github.event.inputs.source_repo || 'chasey-dev/immortalwrt-mt798x-rebase' }}@${{ github.event.inputs.source_ref || '25.12' }}
+        id: clone
+        run: |
+          SRC_REPO="${{ github.event.inputs.source_repo || 'chasey-dev/immortalwrt-mt798x-rebase' }}"
+          SRC_REF="${{ github.event.inputs.source_ref || '25.12' }}"
+          SRC_URL="https://github.com/${SRC_REPO}.git"
+
+          rm -rf "$SOURCE_DIR"
+          ok=0
+          for i in 1 2 3 4 5; do
+            echo "==> 第 $i 次尝试（共 5 次）"
+            rm -rf "$SOURCE_DIR"
+            if git clone -q --depth=1 --single-branch --branch "$SRC_REF" "$SRC_URL" "$SOURCE_DIR"; then
+              ok=1
+              break
+            fi
+            echo "::warning::第 $i 次克隆失败，$((i*10))s 后重试"
+            sleep $((i*10))
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::源码克隆失败（已重试 5 次）：$SRC_URL @ $SRC_REF"
+            exit 1
+          fi
+
+          cd "$SOURCE_DIR"
+          mkdir -p dl .ccache
+          SHORT="$(git rev-parse --short HEAD)"
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_COMMIT_SHORT=$SHORT" >> "$GITHUB_ENV"
+          echo "sha=$SHORT" >> "$GITHUB_OUTPUT"
+          git log -1 --format='源码 commit: %H%n日期: %ci%n说明: %s'
+
+      # ------------------------------------------------------------------
+      # 3. 恢复缓存（dl 源码包 + ccache）—— 必须在克隆之后
+      # ------------------------------------------------------------------
+      - name: 恢复源码包 dl/
+        uses: actions/cache/restore@v6
+        with:
+          path: immortalwrt/dl
+          key: sl3000-dl-${{ steps.clone.outputs.sha }}
+          restore-keys: |
+            sl3000-dl-
+
+      - name: 恢复 ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: immortalwrt/.ccache
+          key: sl3000-ccache-${{ steps.clone.outputs.sha }}
+          restore-keys: |
+            sl3000-ccache-
+
+      # ------------------------------------------------------------------
+      # 4. 注入 SL-3000 设备支持（dts + 设备注册 + 无线校准 fallback）
+      # ------------------------------------------------------------------
+      - name: 注入 SL-3000 设备支持
+        run: |
+          cd "$SOURCE_DIR"
+          # dts
+          cp -r ../builder/devices/mediatek_filogic/diy/target/linux/mediatek/dts/* \
+            target/linux/mediatek/dts/
+          # 设备注册（filogic.mk 设备定义 + 02_network MAC）
+          bash ../builder/scripts/add-sl3000-device-25.12.sh
+          # 无线校准 eeprom fallback（二进制，需从 wuhanhao456 仓库复制到本仓库）
+          mkdir -p files
+          cp -a ../builder/devices/mediatek_filogic/diy/files/. files/ 2>/dev/null || true
+          echo "=== 已注入 dts ==="
+          ls -la target/linux/mediatek/dts/mt7981b-sl-3000-emmc.dts
+          echo "=== files 目录 ==="
+          find files -type f 2>/dev/null | sort || true
+
+      # ------------------------------------------------------------------
+      # 5. feeds
+      # ------------------------------------------------------------------
+      - name: 更新并安装 feeds
+        run: |
+          cd "$SOURCE_DIR"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # ------------------------------------------------------------------
+      # 6. 应用 .config 并 defconfig（校验设备符号必须生效）
+      # ------------------------------------------------------------------
+      - name: 应用配置并 defconfig
+        run: |
+          cd "$SOURCE_DIR"
+          cp ../builder/config/sl3000.config .config
+          make defconfig
+
+          # --- 关键校验：设备符号必须真实生效，否则白编 3 小时 ---
+          if ! grep -q "^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_sl_3000-emmc=y" .config; then
+            echo "::error::sl_3000-emmc 设备未在 .config 中生效！"
+            echo "---- 源码里所有 sl_3000 相关符号 ----"
+            grep -rhoE 'DEVICE_sl_3000[a-z0-9_-]*' target/linux/mediatek/image/filogic.mk 2>/dev/null | sort -u || true
+            echo "---- .config 里 target 相关行 ----"
+            grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)|^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_' .config || true
+            exit 1
+          fi
+          echo "✅ sl_3000-emmc 设备已启用"
+
+      # ------------------------------------------------------------------
+      # 7. 预下载 + 编译
+      # ------------------------------------------------------------------
+      - name: 预下载源码包
+        run: |
+          cd "$SOURCE_DIR"
+          make -j8 download V=s || echo "::warning::部分源码包下载失败，编译阶段会自动重试"
+
+      - name: 编译固件
+        run: |
+          cd "$SOURCE_DIR"
+          JOBS="${{ github.event.inputs.make_jobs }}"
+          if [ -z "$JOBS" ]; then JOBS="$(nproc)"; fi
+          echo "并行度: $JOBS"
+          date
+          make -j"$JOBS"
+          date
+
+      - name: 编译失败时输出错误日志
+        if: failure()
+        run: |
+          cd "$SOURCE_DIR" || true
+          echo "===== logs/ 最近的日志文件 ====="
+          ls -lt logs/ 2>/dev/null | head -20 || true
+          echo "===== 报错片段 ====="
+          grep -rn -i -E "error:|Error [0-9]+|\*\*\* \[" logs/ 2>/dev/null | tail -80 || true
+
+      # ------------------------------------------------------------------
+      # 8. 保存缓存（必须在编译成功之后）
+      # ------------------------------------------------------------------
+      - name: 保存源码包 dl/
+        if: success()
+        uses: actions/cache/save@v6
+        with:
+          path: immortalwrt/dl
+          key: sl3000-dl-${{ steps.clone.outputs.sha }}
+
+      - name: 保存 ccache
+        if: success()
+        uses: actions/cache/save@v6
+        with:
+          path: immortalwrt/.ccache
+          key: sl3000-ccache-${{ steps.clone.outputs.sha }}
+
+      # ------------------------------------------------------------------
+      # 9. 整理产物 + 上传 + 发布
+      # ------------------------------------------------------------------
+      - name: 整理产物
+        id: prep
+        run: |
+          cd "$SOURCE_DIR"
+          DATE="$(date +%Y%m%d)"
+          OUT="../out/${DATE}-${SOURCE_COMMIT_SHORT}"
+          mkdir -p "$OUT"
+          find bin/targets/mediatek/filogic -maxdepth 1 -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name '*.ubi' -o -name '*.fip' \
+               -o -name 'sha256sums' -o -name '*.manifest' \) \
+            -exec cp -v {} "$OUT/" \;
+
+          # manifest 实测：确认开源 mt76 无线包真的进了固件
+          MAN="$(find bin/targets -name '*.manifest' 2>/dev/null | head -1)"
+          {
+            echo "构建时间 : $(date '+%F %T %Z')"
+            echo "源码仓库 : ${{ github.event.inputs.source_repo || 'chasey-dev/immortalwrt-mt798x-rebase' }}"
+            echo "源码分支 : ${{ github.event.inputs.source_ref || '25.12' }}"
+            echo "源码 commit : ${SOURCE_COMMIT}"
+            echo
+            echo "===== manifest 实测（无线/存储关键包）====="
+            if [ -n "$MAN" ]; then
+              for p in kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware \
+                       kmod-mmc kmod-fs-f2fs f2fs-tools losetup; do
+                if grep -qE "^${p} - " "$MAN"; then
+                  echo "  [y] $p"
+                else
+                  echo "  [ ] $p  ← 未进固件，需排查"
+                fi
+              done
+            else
+              echo "⚠️ 未找到 .manifest，跳过实测"
+            fi
+            echo
+            echo "===== 产物清单 ====="
+            ls -lh "$OUT" | grep -v -- 'build-info.txt' || true
+          } > "$OUT/build-info.txt"
+          cat "$OUT/build-info.txt"
+
+          echo "OUT_DIR=$OUT" >> "$GITHUB_ENV"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          # tag 带 run_number：同一天 + 同 commit 编两次会撞 tag，run_number 单调递增保证唯一
+          echo "tag=sl3000-${DATE}-${SOURCE_COMMIT_SHORT}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: 上传固件为 artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: sl3000-${{ steps.prep.outputs.date }}-${{ env.SOURCE_COMMIT_SHORT }}
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: "SL-3000 25.12 ${{ steps.prep.outputs.date }}"
+          files: out/**/*
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          body: |
+            ## 司络 SL-3000 自编译固件（25.12）
+
+            | 项目 | 内容 |
+            | --- | --- |
+            | 源码 | `${{ github.event.inputs.source_repo || 'chasey-dev/immortalwrt-mt798x-rebase' }}` @ `${{ github.event.inputs.source_ref || '25.12' }}` |
+            | 源码 commit | `${SOURCE_COMMIT}` |
+            | 构建时间 | `${{ steps.prep.outputs.date }}` |
+
+            **刷入镜像**：`sl_3000-emmc-squashfs-sysupgrade.bin`（经 U-Boot + GPT 刷入，见仓库 README）。
+
+            **无线**：开源 mt76（`kmod-mt7915e` 5G + `kmod-mt7981-firmware` 2.4G），
+            校准 eeprom 走 NOR Factory 分区（`nvmem-cells = eeprom_factory_0`），
+            另含 fallback 文件 `mediatek/mt7981_eeprom_mt7976_dbdc.bin`（NOR 为空时兜底）。
+
+            📎 附件 `build-info.txt` 是本次构建的 manifest 实测证据（无线/存储关键包是否真的进固件）。
+
+            > ⚠️ 刷机有变砖风险。请按仓库 README 的 U-Boot + GPT 流程操作，
+            > 刷 eMMC 不影响原厂 NOR 引导，首次刷机建议先备份。
